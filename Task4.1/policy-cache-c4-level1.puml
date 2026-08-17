@@ -1,0 +1,64 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+
+skinparam wrapWidth 300
+LAYOUT_WITH_LEGEND()
+LAYOUT_LANDSCAPE()
+
+title
+  <b>Здоровье+ — Policy Cache</b>
+  <i>Снижение нагрузки на 1С «Полисы» (C4 Level 1, фрагмент целевого ландшафта)</i>
+end title
+
+Person(patient, "Пациент", "Записывается к врачу по ДМС в мобильном приложении")
+Person(receptionist, "Администратор клиники", "Проверяет полис на ресепшене")
+
+System_Ext(policy_1c, "⚠ 1С: Полисы", "Legacy-система проверки полисов ДМС. Предел ~50 rps, на пиках 503 и ответы >30 сек (INT-003, SD-001)")
+
+System_Boundary(healthplus, "Здоровье+ — целевой ландшафт") {
+
+    System(mobile_app, "Мобильное приложение", "Запись по ДМС, управление полисом")
+
+    System(mobile_integration_platform, "Мобильная интеграционная платформа", "API Gateway / BFF, ACL для 1С: timeout 2 сек, retry 300/900 мс, circuit breaker 50%/30 сек")
+
+    System(policy_cache, "➕ Policy Cache", "Кеш результатов проверки полисов (Redis): ключ policyId+patientId -> валидность, покрытие, validUntil, checkedAt; TTL 24 ч; request coalescing")
+
+    System(event_broker, "Event Broker", "Очередь отложенных проверок и фоновой ревалидации полисов")
+
+    System(notifications, "Уведомления", "Push/email о результате отложенной проверки")
+}
+
+Rel(patient, mobile_app, "Запись по ДМС")
+Rel(receptionist, mobile_integration_platform, "Проверка полиса на ресепшене", "через существующие каналы")
+
+Rel(mobile_app, mobile_integration_platform, "Проверить полис", "HTTPS/REST")
+Rel(mobile_integration_platform, policy_cache, "1. Чтение результата проверки", "cache hit -> ответ без вызова 1С")
+Rel(mobile_integration_platform, policy_1c, "2. Только при cache miss: проверка полиса", "Sync HTTP через ACL; coalescing параллельных запросов")
+Rel(mobile_integration_platform, policy_cache, "3. Сохранение результата", "запись с TTL 24 ч")
+Rel(mobile_integration_platform, event_broker, "4. При недоступности 1С: отложенная проверка", "policy_verification_pending")
+Rel(event_broker, policy_1c, "5. Фоновая ревалидация до визита", "асинхронно, с retry")
+Rel(event_broker, notifications, "6. Результат отложенной проверки", "async")
+Rel(notifications, patient, "Push: полис подтверждён / нужен документ")
+
+note bottom of policy_cache
+  Эффект: повторные проверки одного полиса
+  (приложение, ресепшен, фоновые перепроверки)
+  не создают нагрузку на 1С.
+  Пиковый RPS к 1С падает кратно и укладывается
+  в предел 50 rps с запасом.
+end note
+
+note bottom of policy_1c
+  Ограничение: кеш не абсолютно свежий
+  (полис могли аннулировать внутри TTL).
+  Компенсация: TTL 24 ч + обязательная свежая
+  проверка перед фактом услуги + бизнес-согласование.
+end note
+
+legend right
+  |= Маркер |= Значение |
+  | ➕ | Новый элемент решения |
+  | ⚠ | Legacy-зависимость / источник риска |
+endlegend
+
+@enduml

@@ -1,0 +1,127 @@
+@startuml
+title Здоровье+ — Saga «Запись к врачу с оплатой и резервированием сдачи анализов»\nParallel Saga (оркестрация + асинхронная коммуникация + итоговая согласованность)\nУспешный сценарий (happy path, логическая последовательность)
+
+skinparam wrapWidth 260
+skinparam sequenceArrowThickness 2
+skinparam participantPadding 12
+
+actor "Пациент" as patient
+participant "Мобильное\nприложение" as app
+participant "API Gateway / BFF\n(идемпотентность, rate limiting)" as gateway
+participant "Saga Orchestrator\n(мобильная интеграционная\nплатформа)" as saga
+participant "IAM" as iam
+participant "1С: Полисы\n(через ACL)" as policy
+participant "Расписание" as schedule
+participant "LIS Adapter" as lis
+participant "Платёжный шлюз\n(внешний)" as payment
+participant "Event Broker" as broker
+participant "Уведомления" as notifications
+
+== Инициация операции ==
+
+patient -> app : Выбрал слот, нажал «Записаться и оплатить»
+activate app
+app -> gateway : POST /api/v1/appointments\nIdempotency-Key: <uuid>,\n{slotId, labTestId, policyId}
+activate gateway
+
+gateway -> gateway : Проверить Idempotency-Key\n(ключ новый — начинаем операцию)
+gateway -> iam : Проверить токен пациента
+activate iam
+iam --> gateway : Пациент аутентифицирован\nи авторизован
+deactivate iam
+
+gateway -> saga : Старт саги\nсоздан sagaId = f(Idempotency-Key)
+activate saga
+gateway --> app : 202 Accepted {operationId}\n«Запись оформляется»
+deactivate gateway
+
+== Шаг 1. Проверка полиса ДМС (повторяемый шаг, чтение) ==
+
+saga -> policy : Проверить полис ДМС\n(policyId, sagaId)\ntimeout + circuit breaker
+activate policy
+policy --> saga : Полис валиден,\nконсультация покрыта ДМС
+deactivate policy
+
+== Шаг 2. Бронирование слота записи (компенсируемый) ==
+
+saga -> schedule : Забронировать слот\n(slotId, patientId, sagaId)\nидемпотентный вызов
+activate schedule
+schedule --> saga : Слот зарезервирован\nbookingId, статус RESERVED
+deactivate schedule
+
+== Шаг 3. Резервирование забора биоматериала (компенсируемый) ==
+
+saga -> lis : Зарезервировать окно забора\n(labTestId, дата/время, sagaId)
+activate lis
+lis --> saga : Резерв создан\nlabReservationId, статус RESERVED
+deactivate lis
+
+== Шаг 4. Авторизация платежа — холд (компенсируемый) ==
+
+saga -> payment : Авторизовать платёж за анализ\n(amount, idempotency-key = sagaId)
+activate payment
+payment --> saga : Средства захолдированы\npaymentId, статус AUTHORIZED
+deactivate payment
+
+== Шаг 5. Списание средств — ТОЧКА НЕВОЗВРАТА ==
+
+saga -> payment : Подтвердить списание (capture)\n(paymentId, sagaId)\nбез автоматических retry
+activate payment
+payment --> saga : Списание подтверждено\nстатус CAPTURED
+deactivate payment
+
+== Шаги 6-7. Подтверждения (повторяемые, идемпотентные, retry) ==
+
+saga -> schedule : Подтвердить запись (bookingId)
+activate schedule
+schedule --> saga : Статус CONFIRMED
+deactivate schedule
+
+saga -> lis : Подтвердить резерв\n(labReservationId)
+activate lis
+lis --> saga : Статус CONFIRMED
+deactivate lis
+
+== Шаг 8. Событие и уведомление (повторяемый, асинхронный) ==
+
+saga -> broker : Publish событие\nAppointmentConfirmed\n(at-least-once)
+activate broker
+broker -> notifications : Событие о подтверждении записи
+activate notifications
+notifications -> patient : Push/email: «Вы записаны,\nанализ забронирован»
+deactivate notifications
+deactivate broker
+
+saga -> saga : Сага завершена: SUCCESS\nрезультат сохранён\nдля Idempotency-Key
+deactivate saga
+
+== Финальный статус для пациента (итоговая согласованность) ==
+
+app -> gateway : GET /api/v1/appointments/{bookingId}\n(или статус получен push-уведомлением)
+activate gateway
+gateway --> app : 200 OK\n{статус CONFIRMED, детали записи}
+deactivate gateway
+app -> patient : Экран «Запись подтверждена»
+deactivate app
+
+note right of saga
+  Логическая последовательность показана синхронно
+  для наглядности. Технически оркестратор общается
+  с сервисами асинхронно через брокер: команды —
+  в топики saga.commands, ответы сервисов —
+  в saga.responses. Потоки не блокируются
+  на время ожидания 1С, LIS и платёжного шлюза.
+end note
+
+note right of payment
+  До точки невозврата (шаг 5) сбой любого шага
+  запускает компенсации в обратном порядке:
+  отмена холда -> отмена резерва LIS -> освобождение слота.
+  После точки невозврата автоматических компенсаций нет:
+  только повторы идемпотентных шагов или ручной разбор;
+  возврат денег — отдельный бизнес-процесс.
+  Для списания автоматический retry запрещён:
+  при таймауте сначала запрашивается статус платежа по sagaId.
+end note
+
+@enduml
