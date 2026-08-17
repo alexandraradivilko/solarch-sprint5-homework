@@ -1,0 +1,83 @@
+@startuml
+title Здоровье+ - доставка результатов анализов в мобильное приложение
+
+skinparam wrapWidth 240
+skinparam activity {
+  BackgroundColor #F8F8F8
+  BorderColor #555555
+  FontSize 13
+}
+
+start
+
+partition "LIS" {
+  :Результат анализа готов;
+  :Передать результат\n(API / managed file / controlled polling);
+}
+
+partition "Results Intake / LIS Adapter" {
+  :Принять payload результата;
+  :Сохранить исходный payload\nв Durable Inbox;
+  :Присвоить correlationId\nи статус RECEIVED;
+  :Проверить формат\nи обязательные поля;
+
+  if (Результат валиден?) then (да)
+    :Проверить дедупликацию\nпо result key / payload hash;
+  else (нет)
+    :Статус VALIDATION_FAILED;
+    :Отправить в DLQ\nи поднять алерт;
+    stop
+  endif
+
+  if (Это дубль?) then (да)
+    :Статус DUPLICATE;
+    :Не обновлять CRM/read model повторно;
+    stop
+  else (нет)
+    :Нормализовать результат\nв целевой формат;
+  endif
+}
+
+fork
+  partition "CRM" {
+    :Идемпотентно обновить\nрезультаты пациента;
+    if (CRM доступна?) then (да)
+      :Статус CRM_UPDATED;
+    else (нет)
+      :Retry с backoff;
+      :После лимита попыток - DLQ\nи алерт эксплуатации;
+    endif
+  }
+fork again
+  partition "Event Broker" {
+    :Опубликовать событие\nLabResultReady;
+    :Гарантия доставки at-least-once;
+    :Контроль lag и DLQ;
+  }
+end fork
+
+partition "Results Read Model" {
+  :Получить LabResultReady;
+  :Идемпотентно обновить\nмодель чтения для приложения;
+  :Статус AVAILABLE_FOR_PATIENT;
+}
+
+partition "Notifications" {
+  :Получить LabResultReady;
+  :Отправить push/SMS/email\nо готовности результата;
+}
+
+partition "Mobile API / App" {
+  :Пациент открывает приложение;
+  :Mobile API проверяет доступ пациента;
+  :Прочитать результат\nиз Results Read Model;
+  :Показать результат и статус\nв мобильном приложении;
+}
+
+partition "Observability" {
+  :Собрать traces, metrics, logs;
+  :Показать latency, lag, DLQ,\nошибки и ручные восстановления;
+}
+
+stop
+@enduml

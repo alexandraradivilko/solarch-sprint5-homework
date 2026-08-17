@@ -1,0 +1,100 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+
+skinparam wrapWidth 300
+LAYOUT_WITH_LEGEND()
+LAYOUT_LANDSCAPE()
+
+title
+  <b>Здоровье+ TO-BE</b>
+  <i>Целевая интеграционная архитектура для мобильного приложения (C4 Level 1)</i>
+end title
+
+Person(patient, "Пациент", "Записывается на прием, оплачивает услуги, управляет полисом ДМС, получает результаты анализов и уведомления")
+Person(doctor, "Врач", "Работает с расписанием и пациентской информацией")
+Person(lab_assistant, "Лаборант", "Контролирует лабораторные результаты")
+Person(ops_engineer, "Эксплуатация", "Контролирует доступность, интеграции, очереди, алерты и инциденты")
+
+System_Ext(payment_gateway, "⚑ Платежный шлюз", "Внешний REST API для онлайн-платежей, статусов оплат и возвратов")
+System_Ext(notification_providers, "⚑ Провайдеры Email/SMS/Push", "Внешние провайдеры доставки сообщений пациентам")
+
+System_Boundary(healthplus_target, "Здоровье+ - целевой ИТ-ландшафт") {
+
+    System(mobile_app, "➕ Мобильное приложение пациента", "Новый цифровой канал: запись, оплата, полисы ДМС, результаты анализов, push-уведомления")
+
+    System(web_portal, "⚑ Веб-портал", "Существующий канал для пациентов, врачей и администраторов")
+
+    System(mobile_integration_platform, "➕ Мобильная интеграционная платформа", "Новая целевая точка входа и интеграционный слой для мобильного приложения: API Gateway/BFF, auth, rate limiting, idempotency, маршрутизация, защита legacy-контрактов")
+
+    System(event_broker, "➕ Event Broker", "Надежный асинхронный обмен событиями записи, оплаты, полиса, готовности анализов и уведомлений")
+
+    System(iam, "➕ IAM / Patient Identity", "Идентификация пациента и контроль доступа к медицинским, платежным и страховым данным")
+
+    System(schedule, "⚑ Расписание", "Существующий сервис управления слотами врачей, записью, подтверждением и отменой записей")
+
+    System(crm, "⚑ CRM", "Существующий сервис карточек пациентов, контактов, истории обращений и результатов анализов")
+
+    System(lis, "⚠ LIS", "Legacy лабораторная система: результаты анализов, SOAP, FTP от оборудования, REST API передачи результатов")
+
+    System(policy_1c, "⚠ 1С: Полисы", "Legacy-система проверки валидности и прикрепления полиса ДМС через HTTP-шлюз")
+
+    System(notifications, "⚑ Уведомления", "Существующий сервис отправки email, SMS и push; в целевом состоянии получает события из брокера")
+
+    System(observability, "➕ Observability & Trace", "Сквозная трассировка, correlation ID, метрики, алерты, контроль очередей и расследование инцидентов")
+}
+
+Rel(patient, mobile_app, "➕ Использует мобильные сценарии")
+Rel(patient, web_portal, "⚑ Использует существующий веб-канал")
+Rel(doctor, web_portal, "⚑ Управляет расписанием и пациентскими данными")
+Rel(lab_assistant, lis, "⚑ Просматривает лабораторные результаты")
+
+Rel(mobile_app, mobile_integration_platform, "➕ Запись, оплата, полисы, результаты, статусы", "HTTPS/REST, sync, Idempotency-Key")
+Rel(mobile_integration_platform, iam, "➕ Аутентификация и авторизация пациента", "OIDC/OAuth2, sync")
+
+Rel(mobile_integration_platform, schedule, "➕ Слоты, запись, отмена, статус записи", "Sync REST + idempotency + timeout")
+Rel(mobile_integration_platform, payment_gateway, "➕ Создание платежа, статус, возврат", "Sync REST + callback/webhook + idempotency")
+Rel(mobile_integration_platform, policy_1c, "➕ Проверка и привязка полиса ДМС", "Sync HTTP через ACL + timeout + circuit breaker + cache")
+Rel(mobile_integration_platform, crm, "➕ Профиль пациента, история, подтвержденные результаты", "Sync REST / optimized read")
+
+Rel(lis, mobile_integration_platform, "➕ Результаты анализов из legacy-контура", "Managed file/batch/API + retry + dedupe")
+Rel(mobile_integration_platform, crm, "➕ Нормализованные результаты анализов и статусы", "REST/API + idempotent update")
+
+Rel(mobile_integration_platform, event_broker, "➕ События записи, оплаты, полиса и готовности анализов", "Async pub/sub")
+Rel(event_broker, notifications, "➕ Команды и события для уведомлений", "Async point-to-point / pub-sub")
+Rel(notifications, notification_providers, "⚑ Доставка сообщений", "Provider API")
+Rel(notification_providers, patient, "⚑ Push/SMS/Email")
+
+Rel(web_portal, schedule, "⚑ Существующие операции расписания", "REST")
+Rel(web_portal, crm, "⚑ Существующие операции с пациентами", "REST")
+Rel(web_portal, notifications, "⚑ Существующие уведомления", "AMQP")
+
+Rel(mobile_integration_platform, observability, "➕ Логи, метрики, traces, correlation ID", "Telemetry")
+Rel(event_broker, observability, "➕ Lag, DLQ, ошибки доставки", "Telemetry")
+Rel(schedule, observability, "➕ Метрики записи и задержек", "Telemetry")
+Rel(crm, observability, "➕ Метрики API и обновления результатов", "Telemetry")
+Rel(lis, observability, "➕ Ошибки загрузки, дубли, задержки", "Telemetry")
+Rel(policy_1c, observability, "➕ Ошибки 1С, latency, circuit breaker state", "Telemetry")
+Rel(ops_engineer, observability, "➕ Мониторинг, расследование и восстановление")
+
+note right of mobile_integration_platform
+  На C4 Level 1 это один крупный software system.
+  Внутри него могут быть API Gateway, Mobile BFF,
+  orchestration, adapters/ACL и read models,
+  но эти детали относятся к Level 2.
+end note
+
+note bottom of event_broker
+  Брокер показан как отдельная система уровня ландшафта,
+  потому что через него развязываются уведомления,
+  платежные статусы, результаты анализов и будущие подписчики.
+  Конкретная технология: пробел / нужно уточнить.
+end note
+
+legend right
+  |= Маркер |= Значение |
+  | ⚑ | Существующая система или поток, сохраняется в целевой картине |
+  | ➕ | Новый или существенно изменяемый элемент для мобильного приложения |
+  | ⚠ | Legacy-зависимость или остаточный архитектурный риск |
+endlegend
+
+@enduml

@@ -1,0 +1,278 @@
+openapi: 3.2.0
+info:
+  title: Zdorovie+ Mobile API — Appointments
+  version: 1.0.0
+  description: |
+    Фрагмент Mobile API «Здоровье+»: получение пациентом списка своих записей к врачу.
+    Спецификация разработана по подходу API-first: контракт является источником правды
+    для мобильного приложения и мобильной интеграционной платформы (API Gateway / BFF).
+  contact:
+    name: Команда мобильной интеграционной платформы
+
+servers:
+  - url: https://api.zdorovie-plus.ru/api/v1
+    description: Production (через API Gateway)
+
+tags:
+  - name: appointments
+    description: Записи пациента к врачу
+
+paths:
+  /appointments:
+    get:
+      tags:
+        - appointments
+      summary: Список записей пациента
+      description: |
+        Возвращает список записей текущего пациента с фильтрацией по статусу
+        и постраничной выдачей. По умолчанию возвращаются предстоящие записи
+        (status=upcoming) — основной сценарий мобильного приложения.
+        Операция идемпотентна по семантике GET и безопасна для повторных вызовов.
+      operationId: listAppointments
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: |
+            Фильтр по статусу записи. Если параметр не передан,
+            возвращаются только предстоящие записи.
+          schema:
+            type: string
+            enum: [upcoming, completed, cancelled]
+            default: upcoming
+          example: upcoming
+        - name: limit
+          in: query
+          required: false
+          description: Размер страницы (сколько записей вернуть).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          example: 20
+        - name: offset
+          in: query
+          required: false
+          description: Смещение выборки (сколько записей пропустить от начала).
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+          example: 0
+      responses:
+        "200":
+          description: Страница списка записей пациента.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppointmentPage"
+              example:
+                data:
+                  - id: "b7e2c1a4-3f5d-4e8a-9c1b-2d7f0a6e5c12"
+                    status: upcoming
+                    doctor:
+                      id: "doc-1024"
+                      fullName: "Иванова Анна Сергеевна"
+                      specialty: "Терапевт"
+                    clinic:
+                      id: "clinic-msk-01"
+                      name: "Здоровье+ на Тверской"
+                      city: "Москва"
+                      address: "ул. Тверская, 12"
+                    timeSlot:
+                      startAt: "2026-08-20T15:30:00+03:00"
+                      endAt: "2026-08-20T16:00:00+03:00"
+                    services:
+                      - id: "svc-consult-therapist"
+                        name: "Консультация терапевта"
+                        paymentStatus: covered_by_insurance
+                      - id: "svc-lab-blood"
+                        name: "Общий анализ крови"
+                        paymentStatus: paid
+                    labReservation:
+                      status: confirmed
+                      timeSlot:
+                        startAt: "2026-08-20T14:00:00+03:00"
+                        endAt: "2026-08-20T14:15:00+03:00"
+                    createdAt: "2026-08-17T09:12:44+03:00"
+                pagination:
+                  limit: 20
+                  offset: 0
+                  total: 1
+                  hasMore: false
+        "401":
+          description: Отсутствует или недействителен access token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error:
+                  code: UNAUTHORIZED
+                  message: "Access token отсутствует, истёк или недействителен. Обновите токен и повторите запрос."
+                  traceId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+        "500":
+          description: Внутренняя ошибка сервера или недоступность внутренней зависимости.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error:
+                  code: INTERNAL_ERROR
+                  message: "Произошла внутренняя ошибка. Повторите запрос позже; если ошибка сохраняется, обратитесь в поддержку и укажите traceId."
+                  traceId: "9b1c2d3e-4f5a-6789-b0c1-d2e3f4a5b6c7"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access token пациента, выпущенный IAM / Patient Identity (OIDC поверх OAuth2).
+        Передаётся в заголовке Authorization: Bearer <token>.
+        Пациент видит только свои записи: идентификатор пациента извлекается
+        из токена, а не из параметров запроса.
+
+  schemas:
+    AppointmentPage:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Appointment"
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+
+    Appointment:
+      type: object
+      required: [id, status, doctor, clinic, timeSlot, services, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Идентификатор записи.
+        status:
+          type: string
+          enum: [upcoming, completed, cancelled]
+          description: Текущий статус записи.
+        doctor:
+          $ref: "#/components/schemas/Doctor"
+        clinic:
+          $ref: "#/components/schemas/Clinic"
+        timeSlot:
+          $ref: "#/components/schemas/TimeSlot"
+        services:
+          type: array
+          description: Услуги в рамках записи (консультация, анализы).
+          items:
+            $ref: "#/components/schemas/ServiceItem"
+        labReservation:
+          $ref: "#/components/schemas/LabReservation"
+        createdAt:
+          type: string
+          format: date-time
+          description: Дата и время создания записи.
+
+    Doctor:
+      type: object
+      required: [id, fullName, specialty]
+      properties:
+        id:
+          type: string
+        fullName:
+          type: string
+        specialty:
+          type: string
+
+    Clinic:
+      type: object
+      required: [id, name, city, address]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        city:
+          type: string
+        address:
+          type: string
+
+    TimeSlot:
+      type: object
+      required: [startAt, endAt]
+      properties:
+        startAt:
+          type: string
+          format: date-time
+        endAt:
+          type: string
+          format: date-time
+
+    ServiceItem:
+      type: object
+      required: [id, name, paymentStatus]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        paymentStatus:
+          type: string
+          enum: [covered_by_insurance, paid, pending]
+          description: |
+            Как оплачивается услуга: покрыта полисом ДМС, оплачена пациентом
+            или ожидает оплаты/проверки.
+
+    LabReservation:
+      type: object
+      required: [status, timeSlot]
+      properties:
+        status:
+          type: string
+          enum: [reserved, confirmed, cancelled]
+        timeSlot:
+          $ref: "#/components/schemas/TimeSlot"
+
+    Pagination:
+      type: object
+      required: [limit, offset, total, hasMore]
+      properties:
+        limit:
+          type: integer
+          description: Фактический размер страницы.
+        offset:
+          type: integer
+          description: Фактическое смещение выборки.
+        total:
+          type: integer
+          description: Общее число записей, удовлетворяющих фильтру.
+        hasMore:
+          type: boolean
+          description: Есть ли следующая страница (offset + limit < total).
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, traceId]
+          properties:
+            code:
+              type: string
+              description: Машиночитаемый код ошибки.
+            message:
+              type: string
+              description: Человекочитаемое описание для отображения/логов.
+            traceId:
+              type: string
+              description: |
+                Сквозной идентификатор запроса (correlation ID).
+                Позволяет найти цепочку вызова в distributed tracing.
